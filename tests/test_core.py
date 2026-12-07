@@ -284,3 +284,33 @@ def test_stale_firing_alerts_pruned_but_resolution_kept(tmp_path, hook):
 def test_scrub():
     assert "<url>" in scrub("failed https://eth-sepolia.example/v3/abcdef")
     assert "<hex32>" in scrub("key 0x" + "ab" * 32)
+
+
+def test_seq_nonce_hint_overrides_broken_endpoint(tmp_path, monkeypatch):
+    # /tx is authoritative about an account's nonce; /nonce can disagree with it (observed returning
+    # 0 for an account /tx rejected at a higher nonce). The client must be able to drive the signing
+    # nonce from /tx feedback and from its own accepted ops, not solely from /nonce -- that is what
+    # self-heals the seq.rejections / "got 0" loop without any DB access.
+    from qatraffic.seqclient import Sequencer, SeqRejected
+
+    cfg = make_cfg(tmp_path, QA_TRAFFIC_SEQUENCER_URL="http://seq.invalid")
+    db = DB(tmp_path / "s.sqlite3")
+    log = EventLog(tmp_path / "logs", stdout=open(os.devnull, "w"))
+    s = Sequencer(cfg, db, log)
+
+    server = {"next_nonce": 0}   # the endpoint is stuck at 0 for everyone
+    monkeypatch.setattr(s, "_req", lambda *a, **k: type("R", (), {"json": staticmethod(lambda: server)})())
+    addr = "0xAbC0000000000000000000000000000000000001"
+
+    assert s.next_nonce(addr) == 0                      # nothing learned yet: trust the endpoint
+    # a /tx rejection carries the authoritative expected nonce
+    assert SeqRejected(422, "EXECUTION_REJECTED", "bad nonce: expected 3, got 0").expected_nonce == 3
+    s.learn_nonce(addr, 3)
+    assert s.next_nonce(addr) == 3                       # hint wins over the broken 0
+    assert s.next_nonce(addr.lower()) == 3              # case-insensitive
+    s.observe_accept(addr, 3)                            # our op at 3 landed -> next is 4
+    assert s.next_nonce(addr) == 4
+    s.learn_nonce(addr, 2)                               # /tx is authoritative even downward (rollback)
+    assert s.next_nonce(addr) == 2
+    server["next_nonce"] = 9                              # a recovered endpoint above the hint wins
+    assert s.next_nonce(addr) == 9

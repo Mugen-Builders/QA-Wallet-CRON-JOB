@@ -38,6 +38,7 @@ TERMINAL_STEP = ("mined", "skipped", "failed", "reverted", "done")
 DRAIN_WAIT_MAX_S = 3600       # virtual seconds a user waits for a deposit to reach the sequencer
 SEQ_RETRY_LIMIT = 4
 SEQ_GIVE_UP_S = 1800          # virtual seconds of sequencer outage before a user changes plans
+NONCE_CORRECT_LIMIT = 3       # re-signs at the sequencer's stated nonce before a step gives up
 
 
 # ---- calldata ----
@@ -489,6 +490,9 @@ class Engine:
         ctx.log.info("userop.soft", step=st["id"], slot=st["slot"], kind=st["kind"], nonce=uo["nonce"], max_fee=uo["max_fee"],
                      amount=p["amount"], invalid=bool(st["invalid"]), latency_ms=round((now - uo["signed_at"]) * 1000),
                      note=note)
+        ctx.seq.observe_accept(uo["sender"], uo["nonce"])
+        ctx.alerts.resolve("seq.rejections", "a user op was accepted again")
+        ctx.alerts.resolve("seq.nonce_stuck", "a user op was accepted again")
         self._finish(st, "done", f"soft-confirmed nonce {uo['nonce']}")
         return True
 
@@ -539,6 +543,27 @@ class Engine:
                 ctx.db.x("UPDATE user_ops SET status='signed' WHERE id=?", (uo["id"],))
                 self._soft(st, p, ctx.db.q1("SELECT * FROM user_ops WHERE id=?", (uo["id"],)), {"nonce": uo["nonce"]},
                            note="bad-nonce answer to a resubmission")
+                return
+            if e.expected_nonce is not None and e.expected_nonce != uo["nonce"]:
+                # /tx is authoritative about this account's nonce. /nonce can disagree with it (seen
+                # returning 0 for an account /tx rejects at a higher nonce), so the value we signed may
+                # be stale. Adopt exactly what /tx demands and re-sign -- a 422 persists nothing, so no
+                # state is lost. Self-healing: no DB access needed.
+                ctx.seq.learn_nonce(uo["sender"], e.expected_nonce)
+                corr = int(p.get("nonce_corrections", 0)) + 1
+                p["nonce_corrections"] = corr
+                ctx.log.warn("seq.nonce_corrected", step=st["id"], slot=st["slot"], signed=uo["nonce"],
+                             expected=e.expected_nonce, attempt=corr)
+                if corr <= NONCE_CORRECT_LIMIT:
+                    ctx.db.x("UPDATE steps SET params=? WHERE id=?", (json.dumps(p), st["id"]))
+                    self._wait(st, now_v + 5, f"nonce behind sequencer: re-signing at {e.expected_nonce}")
+                    return
+                self._finish(st, "failed", f"nonce stayed behind the sequencer after {corr - 1} corrections "
+                                           f"(it expected {e.expected_nonce})")
+                ctx.alerts.raise_("seq.nonce_stuck", "warning", "A user-op nonce stays behind the sequencer",
+                                  f"step {st['id']} slot {st['slot']}: signed {uo['nonce']}, sequencer expected "
+                                  f"{e.expected_nonce} after {corr - 1} corrections -- /nonce likely disagrees "
+                                  "with /tx for this account")
                 return
         if e.is_bug:
             self._finish(st, "failed", f"sequencer refused the request: {e}")

@@ -58,6 +58,24 @@ class Sequencer:
         self.egress_failures = 0
         self.last_error: str | None = None
         self.last_ok_at: float | None = None
+        # Best-known next nonce per account, learned at runtime from authoritative signals so a
+        # single wrong /nonce reading can't wedge an account. /tx is the authority: a "bad nonce:
+        # expected N" rejection gives the exact current nonce, and our own accepted op at nonce n
+        # means the account is now at n+1. next_nonce() takes the max of this and whatever /nonce
+        # reports, so /nonce still wins whenever it is correct. Keyed by lower-case address.
+        # (Observed: /nonce can return 0 for an account /tx then rejects at a higher nonce; cause
+        # not pinned -- possibly a stale reading or an era/state mismatch after a redeploy.)
+        self.nonce_hint: dict[str, int] = {}
+
+    def learn_nonce(self, sender: str, expected: int) -> None:
+        """Adopt the exact nonce /tx said it expects for `sender` (authoritative; may go up or down)."""
+        self.nonce_hint[sender.lower()] = expected
+
+    def observe_accept(self, sender: str, nonce: int) -> None:
+        """An op at `nonce` was accepted, so the account's next nonce is at least nonce+1."""
+        key = sender.lower()
+        if nonce + 1 > self.nonce_hint.get(key, -1):
+            self.nonce_hint[key] = nonce + 1
 
     # ---- transport ----
     def _req(self, method, path, *, json_body=None, params=None, timeout=15.0, egress=False):
@@ -119,7 +137,8 @@ class Sequencer:
         return self._req("GET", "/fee").json()
 
     def next_nonce(self, sender: str) -> int:
-        return int(self._req("GET", "/nonce", params={"sender": sender}).json()["next_nonce"])
+        server = int(self._req("GET", "/nonce", params={"sender": sender}).json()["next_nonce"])
+        return max(server, self.nonce_hint.get(sender.lower(), 0))
 
     def submit(self, sender: str, nonce: int, max_fee: int, data: bytes, signature: bytes) -> dict:
         body = {"message": {"nonce": nonce, "max_fee": max_fee, "data": "0x" + data.hex()},
