@@ -11,7 +11,7 @@ import os
 # the release tag it was built from: the Docker build injects QA_TRAFFIC_BUILD_VERSION (the git tag,
 # via docker/metadata-action) and QA_TRAFFIC_BUILD_SHA, so the deployed bot logs the exact release it
 # is running instead of a hand-maintained string that drifts behind the tags. Bump this on a release.
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 
 def version_string() -> str:
