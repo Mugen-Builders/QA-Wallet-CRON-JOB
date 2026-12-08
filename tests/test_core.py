@@ -421,3 +421,35 @@ def test_precheck_stage_recovers_within_retries(tmp_path):
     assert P._run_stage(svc, "l1_rpc", flaky) == "reachable"
     assert calls["n"] == 2
     assert raised == []                          # recovered -> no alert, no block
+
+
+def test_precheck_streams_to_discord(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from qatraffic import precheck as P
+    posts = []
+    flushes = {"n": 0}
+    outbox = SimpleNamespace(enabled=True,
+                             lifecycle=lambda title, body, fields=None: posts.append((title, fields)),
+                             flush=lambda: flushes.__setitem__("n", flushes["n"] + 1))
+    svc = SimpleNamespace(
+        cfg=SimpleNamespace(startup_precheck=True, precheck_discord=True, precheck_retries=1,
+                            precheck_retry_sleep=0.0, chain_id=31337, app_address="0xapp"),
+        log=EventLog(tmp_path / "logs", stdout=open(os.devnull, "w")),
+        alerts=SimpleNamespace(outbox=outbox, raise_=lambda *a, **k: None, flush=lambda: None),
+    )
+    monkeypatch.setattr(P, "_stages", lambda s: [("config", lambda: "state=ready"),
+                                                 ("funder", None),  # skipped stage: not posted
+                                                 ("l1_rpc", lambda: "chain 31337")])
+    P.run_startup_precheck(svc)
+    titles = [t for t, _ in posts]
+    assert titles[0].startswith("⏳ Startup precheck started")
+    assert "✅ config" in titles and "✅ l1_rpc" in titles      # one live line per passing stage
+    assert not any(t == "✅ funder" for t in titles)            # skipped stages are not posted
+    assert titles[-1].startswith("✅ Startup precheck passed")  # final summary
+    assert flushes["n"] == len(posts)                          # each post flushed live
+
+    # with precheck_discord off, nothing is sent
+    posts.clear(); flushes["n"] = 0
+    svc.cfg.precheck_discord = False
+    P.run_startup_precheck(svc)
+    assert posts == [] and flushes["n"] == 0

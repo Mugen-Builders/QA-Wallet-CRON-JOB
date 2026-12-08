@@ -37,22 +37,58 @@ class PrecheckError(Exception):
     """A stage failed every retry; the caller must block startup."""
 
 
+def _discord(svc, title: str, body: str, fields=None) -> None:
+    """Post one startup-precheck line to Discord and flush it immediately, so an operator watching
+    the channel sees the boot progress live. Best-effort: a Discord failure never blocks the boot."""
+    cfg = svc.cfg
+    if not cfg.precheck_discord:
+        return
+    ob = getattr(svc.alerts, "outbox", None)
+    if ob is None or not ob.enabled:
+        return
+    try:
+        ob.lifecycle(title, body, fields)
+        ob.flush()
+    except Exception as e:  # noqa: BLE001 - Discord is a convenience, never a boot blocker
+        svc.log.warn("precheck.discord_failed", error=str(e)[:200])
+
+
 def run_startup_precheck(svc) -> None:
     """Run the full staged precheck. No-op unless QA_TRAFFIC_STARTUP_PRECHECK is on. Raises
-    PrecheckError if any stage fails all its retries (caller blocks startup)."""
+    PrecheckError if any stage fails all its retries (caller blocks startup). When
+    QA_TRAFFIC_PRECHECK_DISCORD is on and a webhook is set, the progress is streamed to Discord."""
     cfg, log = svc.cfg, svc.log
     if not cfg.startup_precheck:
         return
+    stages = _stages(svc)
+    planned = [n for n, fn in stages if fn is not None]
     log.info("precheck.start", retries=cfg.precheck_retries, retry_sleep_s=cfg.precheck_retry_sleep,
              app=cfg.app_address or "not set")
+    _discord(svc, "⏳ Startup precheck started",
+             f"Running **{len(planned)}** stages on chain **{cfg.chain_id}**, app "
+             f"`{cfg.app_address or 'not set'}`.\nStages: {', '.join(planned)}")
     passed = 0
-    for name, fn in _stages(svc):
+    done: list[tuple[str, str]] = []
+    for name, fn in stages:
         if fn is None:
             log.info("precheck.step", stage=name, status="skipped", detail="not applicable to this config")
+            done.append((name, "skipped"))
             continue
-        _run_stage(svc, name, fn)
+        try:
+            detail = _run_stage(svc, name, fn)
+        except PrecheckError as e:
+            # the stage already raised a critical alert; add a concise failure summary with context
+            _discord(svc, f"❌ Startup precheck FAILED: {name}",
+                     f"The `{name}` stage failed after {cfg.precheck_retries} attempts — startup is "
+                     f"**blocked**.\n```{str(e)[:400]}```",
+                     [(n, d) for n, d in done] + [(name, "FAILED")])
+            raise
         passed += 1
+        done.append((name, detail))
+        _discord(svc, f"✅ {name}", detail or "ok")
     log.info("precheck.done", status="ok", stages_passed=passed)
+    _discord(svc, "✅ Startup precheck passed",
+             f"All **{passed}** stages OK — the bot is starting traffic.", done)
 
 
 def _stages(svc):
@@ -136,11 +172,12 @@ def _stage_l1(svc) -> str:
 
 def _stage_contracts(svc) -> str:
     cfg, l1 = svc.cfg, svc.ctx.l1
-    from .chain import L1
     for addr, label in ((cfg.input_box, "InputBox"), (cfg.erc20_portal, "Erc20Portal"), (cfg.token, "token")):
         if len(l1._call(lambda w3, a=addr: w3.eth.get_code(a))) == 0:
             raise PrecheckError(f"no code at {label} {addr}")
-    dec = l1._call(lambda w3: L1._c(w3, cfg.token).functions.decimals().call())
+    # l1.token is a prebuilt contract object; L1._c rebinds it to the live endpoint (it reads
+    # contract.address/.abi, so it must be the contract, not the plain address string).
+    dec = l1._call(lambda w3: l1._c(w3, l1.token).functions.decimals().call())
     if dec != 6:
         raise PrecheckError(f"token decimals {dec}, the bot assumes 6")
     return "InputBox, portal and token present; token has 6 decimals"

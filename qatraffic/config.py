@@ -189,6 +189,10 @@ class Config:
     precheck_retries: int = 3           # attempts per stage before it fails
     precheck_retry_sleep: float = 3.0   # seconds between attempts
     precheck_input_timeout: float = 600.0  # seconds to wait for the round-trip input to be processed
+    # stream the startup precheck to Discord (a header, one line per stage as it passes, a final
+    # summary, and a failure notice) so an operator can watch a fresh boot and see what breaks.
+    # Only sends when a webhook is configured and the precheck is on.
+    precheck_discord: bool = True
     # wallet derivation cross-check with Foundry cast: require | auto | off (see load_wallets)
     wallet_crosscheck: str = "require"
 
@@ -349,6 +353,7 @@ def load(env=None, require_secrets: bool = True) -> Config:
         precheck_retries=_int(env, "QA_TRAFFIC_PRECHECK_RETRIES", 3),
         precheck_retry_sleep=_float(env, "QA_TRAFFIC_PRECHECK_RETRY_SLEEP", 3.0),
         precheck_input_timeout=_float(env, "QA_TRAFFIC_PRECHECK_INPUT_TIMEOUT", 600.0),
+        precheck_discord=_bool(env, "QA_TRAFFIC_PRECHECK_DISCORD", True),
         wallet_crosscheck=(_env(env, "QA_TRAFFIC_WALLET_CROSSCHECK", "require") or "require").lower(),
     )
     _validate(cfg)
