@@ -28,6 +28,12 @@ class Outbox:
     # drain still delivers the firing embed, so a real spike is never silently swallowed. The flood
     # this guards against was tens of minutes of queued alerts replayed after a connectivity gap.
     STALE_AFTER_S = 300.0
+    # Space successive webhook POSTs at least this far apart (seconds) so a burst -- the ~12
+    # startup-precheck embeds, or many queued messages draining after a reconnect -- stays under
+    # Discord's ~5 requests / 2s per-webhook limit and never provokes a 429 storm. Paces across
+    # flush() calls too (the precheck enqueues then flushes one embed at a time), via the
+    # _last_send_at timestamp carried on the instance. Set to 0 to disable pacing.
+    MIN_SEND_INTERVAL_S = 0.5
 
     def __init__(self, db, log, webhook_url: str | None, prefix: str):
         self.db, self.log = db, log
@@ -36,6 +42,7 @@ class Outbox:
         self.session = requests.Session()
         self.last_error: str | None = None
         self.consecutive_failures = 0
+        self._last_send_at = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -164,7 +171,9 @@ class Outbox:
         rows = self.db.q("SELECT * FROM outbox WHERE sent_at IS NULL AND attempts < ? AND next_attempt_at <= ? ORDER BY id LIMIT ?",
                          (self.MAX_ATTEMPTS, now, max_messages))
         for r in rows:
+            self._pace()
             ok, retry_after, err = self._post(json.loads(r["payload"]), r["attachment_name"], r["attachment"])
+            self._last_send_at = time.time()  # any POST (even a 429) counts against the rate limit
             if ok:
                 self.db.x("UPDATE outbox SET sent_at=?, attempts=attempts+1 WHERE id=?", (time.time(), r["id"]))
                 self.db.record_rpc("discord", True)
@@ -178,6 +187,14 @@ class Outbox:
                       (time.time() + backoff, err, r["id"]))
             self.log.warn("discord.send_failed", error=err, attempt=r["attempts"] + 1)
             break  # keep ordering; try again later
+
+    def _pace(self) -> None:
+        """Sleep just long enough that successive webhook POSTs are >= MIN_SEND_INTERVAL_S apart."""
+        if self.MIN_SEND_INTERVAL_S <= 0:
+            return
+        wait = self.MIN_SEND_INTERVAL_S - (time.time() - self._last_send_at)
+        if wait > 0:
+            time.sleep(wait)
 
     def _post(self, body: dict, att_name, att_text):
         try:

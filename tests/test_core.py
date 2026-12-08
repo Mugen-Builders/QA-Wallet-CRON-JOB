@@ -281,6 +281,34 @@ def test_stale_firing_alerts_pruned_but_resolution_kept(tmp_path, hook):
     assert ob.pending_count() == 0
 
 
+def test_outbox_paces_sends_under_rate_limit(tmp_path, hook, monkeypatch):
+    # A burst -- the startup-precheck embeds, or a reconnect backlog -- is paced so successive
+    # webhook POSTs are >= MIN_SEND_INTERVAL_S apart, keeping it under Discord's per-webhook burst
+    # limit. Pacing must hold even when messages are enqueued and flushed one at a time (exactly
+    # how the precheck streams its stages). Sleep is stubbed so the test is instant.
+    db = DB(tmp_path / "s.sqlite3")
+    log = EventLog(tmp_path / "logs", stdout=open(os.devnull, "w"))
+    ob = Outbox(db, log, hook, "[t]")
+    _Hook.fail_first = 0
+    slept = []
+    monkeypatch.setattr("qatraffic.notify.time.sleep", lambda s: slept.append(s))
+    for i in range(4):
+        ob.lifecycle(f"stage {i}", "ok")
+        ob.flush(max_messages=1)
+    assert len(_Hook.calls) == 4                              # every message still delivered
+    paced = [s for s in slept if s > 0]
+    assert len(paced) == 3                                    # first send immediate, next three paced
+    assert all(0.3 <= s <= ob.MIN_SEND_INTERVAL_S + 0.01 for s in paced)
+    # pacing can be turned off
+    ob2 = Outbox(db, log, hook, "[t]")
+    ob2.MIN_SEND_INTERVAL_S = 0
+    slept.clear()
+    for i in range(3):
+        ob2.lifecycle(f"x{i}", "ok")
+        ob2.flush(max_messages=1)
+    assert [s for s in slept if s > 0] == []                  # no pacing sleeps when disabled
+
+
 def test_scrub():
     assert "<url>" in scrub("failed https://eth-sepolia.example/v3/abcdef")
     assert "<hex32>" in scrub("key 0x" + "ab" * 32)
