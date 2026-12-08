@@ -372,3 +372,52 @@ def test_seq_readyz_404_flags_wrong_port(tmp_path):
         assert ei.value.status == 404
     finally:
         srv.shutdown()
+
+
+def test_precheck_disabled_is_noop(tmp_path):
+    from types import SimpleNamespace
+    from qatraffic import precheck as P
+    log = EventLog(tmp_path / "logs", stdout=open(os.devnull, "w"))
+    svc = SimpleNamespace(cfg=SimpleNamespace(startup_precheck=False), log=log)
+    P.run_startup_precheck(svc)  # off -> returns immediately, touches nothing else
+
+
+def _fake_svc(tmp_path):
+    from types import SimpleNamespace
+    raised = []
+    return SimpleNamespace(
+        cfg=SimpleNamespace(precheck_retries=3, precheck_retry_sleep=0.0),
+        log=EventLog(tmp_path / "logs", stdout=open(os.devnull, "w")),
+        alerts=SimpleNamespace(raise_=lambda *a, **k: raised.append(a[0]), flush=lambda: None),
+    ), raised
+
+
+def test_precheck_stage_retries_then_blocks(tmp_path):
+    from qatraffic import precheck as P
+    svc, raised = _fake_svc(tmp_path)
+    calls = {"n": 0}
+
+    def always_fail():
+        calls["n"] += 1
+        raise RuntimeError("backend down")
+
+    with pytest.raises(P.PrecheckError):
+        P._run_stage(svc, "l1_rpc", always_fail)
+    assert calls["n"] == 3                       # retried exactly precheck_retries times
+    assert "precheck.l1_rpc" in raised           # a blocking alert was raised
+
+
+def test_precheck_stage_recovers_within_retries(tmp_path):
+    from qatraffic import precheck as P
+    svc, raised = _fake_svc(tmp_path)
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise RuntimeError("transient")
+        return "reachable"
+
+    assert P._run_stage(svc, "l1_rpc", flaky) == "reachable"
+    assert calls["n"] == 2
+    assert raised == []                          # recovered -> no alert, no block

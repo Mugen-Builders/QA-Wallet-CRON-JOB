@@ -31,6 +31,7 @@ from .ingest import sync_inputs
 from .node import Node, NodeError, NodeUnavailable
 from .notify import Outbox
 from .personas import rng_for
+from .precheck import PrecheckError, run_startup_precheck
 from .preflight import config_report
 from .runtime import Ctx, FunderWallet, bootstrap_run, load_profiles, population
 from .seqclient import Sequencer, SeqRejected, SeqUnavailable
@@ -61,7 +62,7 @@ class Service:
         signal.signal(signal.SIGINT, self._signal)
         cfg = self.cfg
         gap = self.health.startup_gap()
-        self.log.info("service.start", version=__import__("qatraffic").__version__, accounts=cfg.account_count,
+        self.log.info("service.start", version=__import__("qatraffic").version_string(), accounts=cfg.account_count,
                       app=cfg.app_address or "not set", gap_s=round(gap) if gap else None)
         self._log_config_status()
         wallets = A.load_wallets(cfg.entropy, cfg.account_offset, cfg.account_count,
@@ -78,6 +79,8 @@ class Service:
         self.health.serve_http()
         sd_notify("READY=1\nSTATUS=starting")
         self._announce_start(gap)
+        # Opt-in staged self-test. Raises PrecheckError (caught in run()) to block startup on failure.
+        run_startup_precheck(self)
 
     def _announce_start(self, gap):
         cfg = self.cfg
@@ -383,7 +386,13 @@ class Service:
 
     # ---------------------------------------------------------------- loop
     def run(self):
-        self.start()
+        try:
+            self.start()
+        except PrecheckError as e:
+            # Startup precheck failed every retry: do not serve traffic on an unverified stack.
+            self.log.critical("precheck.blocked", msg="startup blocked by failed precheck", error=str(e)[:300])
+            self.outbox.flush()
+            raise SystemExit(3)
         last_report_check = 0.0
         while not self.stop:
             t_iter = time.time()

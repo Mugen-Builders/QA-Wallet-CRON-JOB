@@ -27,9 +27,17 @@ COPY qatraffic ./qatraffic
 # optional independent `cast` re-derivation is skipped with a warning -- the always-on BIP-39
 # known-answer vector and the Python derivation still verify the wallets. To enforce the cast
 # cross-check instead, install Foundry in the image and set this to "require".
+# Release identity, injected by CI from the git tag (docker/metadata-action) and commit sha, so the
+# running bot logs the exact release it is (service.start version=...). Empty on a plain local build,
+# where qatraffic falls back to its source __version__.
+ARG QA_TRAFFIC_BUILD_VERSION=""
+ARG QA_TRAFFIC_BUILD_SHA=""
+
 ENV QA_TRAFFIC_HOME=/data \
     QA_TRAFFIC_HEALTH_PORT=8080 \
     QA_TRAFFIC_WALLET_CROSSCHECK=auto \
+    QA_TRAFFIC_BUILD_VERSION=$QA_TRAFFIC_BUILD_VERSION \
+    QA_TRAFFIC_BUILD_SHA=$QA_TRAFFIC_BUILD_SHA \
     PYTHONUNBUFFERED=1
 RUN mkdir -p /data
 

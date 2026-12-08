@@ -181,6 +181,14 @@ class Config:
     health_max_stale_seconds: float = 600.0
     # periodic "I am alive and here is what I am doing" log pulse (event status.pulse); 0 = off
     status_pulse_seconds: float = 1800.0
+    # staged startup self-test (event precheck.*): off by default. When on it runs read-only checks
+    # (config, DB, wallets, L1, contracts, funder, app, node, sequencer) AND a real input round-trip
+    # (deposit + sequencer op, confirmed processed by the node -- spends gas), each stage retried
+    # before it fails and BLOCKS startup.
+    startup_precheck: bool = False
+    precheck_retries: int = 3           # attempts per stage before it fails
+    precheck_retry_sleep: float = 3.0   # seconds between attempts
+    precheck_input_timeout: float = 600.0  # seconds to wait for the round-trip input to be processed
     # wallet derivation cross-check with Foundry cast: require | auto | off (see load_wallets)
     wallet_crosscheck: str = "require"
 
@@ -337,6 +345,10 @@ def load(env=None, require_secrets: bool = True) -> Config:
         health_port=_int(env, "QA_TRAFFIC_HEALTH_PORT", 0),
         health_max_stale_seconds=_float(env, "QA_TRAFFIC_HEALTH_MAX_STALE_SECONDS", 600.0),
         status_pulse_seconds=_float(env, "QA_TRAFFIC_STATUS_PULSE_SECONDS", 1800.0),
+        startup_precheck=_bool(env, "QA_TRAFFIC_STARTUP_PRECHECK", False),
+        precheck_retries=_int(env, "QA_TRAFFIC_PRECHECK_RETRIES", 3),
+        precheck_retry_sleep=_float(env, "QA_TRAFFIC_PRECHECK_RETRY_SLEEP", 3.0),
+        precheck_input_timeout=_float(env, "QA_TRAFFIC_PRECHECK_INPUT_TIMEOUT", 600.0),
         wallet_crosscheck=(_env(env, "QA_TRAFFIC_WALLET_CROSSCHECK", "require") or "require").lower(),
     )
     _validate(cfg)
@@ -378,5 +390,11 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("QA_TRAFFIC_HEALTH_MAX_STALE_SECONDS must be > 0")
     if cfg.status_pulse_seconds < 0:
         raise ConfigError("QA_TRAFFIC_STATUS_PULSE_SECONDS must be >= 0 (0 = off)")
+    if cfg.precheck_retries < 1:
+        raise ConfigError("QA_TRAFFIC_PRECHECK_RETRIES must be >= 1")
+    if cfg.precheck_retry_sleep < 0:
+        raise ConfigError("QA_TRAFFIC_PRECHECK_RETRY_SLEEP must be >= 0")
+    if cfg.precheck_input_timeout <= 0:
+        raise ConfigError("QA_TRAFFIC_PRECHECK_INPUT_TIMEOUT must be > 0")
     if cfg.wallet_crosscheck not in ("require", "auto", "off"):
         raise ConfigError("QA_TRAFFIC_WALLET_CROSSCHECK must be one of require, auto, off")
