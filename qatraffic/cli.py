@@ -35,8 +35,15 @@ def _cfg(require_secrets=True):
 
 
 def cmd_run(_):
+    # Load here (not via _cfg) so a missing/invalid required var prints a structured, grep-able
+    # config.status line to stdout (visible in `fly logs`) before exit, not just a stderr string.
+    try:
+        cfg = cfgmod.load()
+    except cfgmod.ConfigError as e:
+        print(f"ERROR    config.status | ready=false state=blocked | blocked={e}", flush=True)
+        sys.exit(2)
     from .service import Service
-    Service(_cfg()).run()
+    Service(cfg).run()
 
 
 def cmd_new_entropy(_):
@@ -128,6 +135,17 @@ def cmd_selfcheck(_):
     from .chain import L1, RpcUnavailable
     from .db import DB
     from .events import EventLog
+    from .preflight import config_report
+    rep = config_report(cfg)
+    p = rep["present"]
+    print(f"config: state={rep['state']} ready={rep['ready']} app={p['app']} "
+          f"ingress={p['sequencer_ingress']} egress={p['sequencer_egress']} "
+          f"node_rpc={p['node_rpc']} node_inspect={p['node_inspect']} funder={p['funder_key']} discord={p['discord']}")
+    if rep["missing_required"]:
+        print(f"  MISSING (blocking): {', '.join(rep['missing_required'])}")
+    for d in rep["degraded"]:
+        print(f"  degraded: {d}")
+    print()
     rows = []
 
     def check(name, fn):

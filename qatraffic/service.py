@@ -31,6 +31,7 @@ from .ingest import sync_inputs
 from .node import Node, NodeError, NodeUnavailable
 from .notify import Outbox
 from .personas import rng_for
+from .preflight import config_report
 from .runtime import Ctx, FunderWallet, bootstrap_run, load_profiles, population
 from .seqclient import Sequencer, SeqRejected, SeqUnavailable
 from .schedule import Clock, day_start, day_target, plan_day, utc_date
@@ -49,7 +50,7 @@ class Service:
         self.alerts = Alerts(self.db, self.log, self.outbox, cfg.alert_repeat_hours)
         self.health = Health(cfg, self.db, self.log)
         self.ctx: Ctx | None = None
-        self._t = {"reconcile": 0.0, "checks": 0.0, "plan": 0.0, "floor": 0.0}
+        self._t = {"reconcile": 0.0, "checks": 0.0, "plan": 0.0, "floor": 0.0, "pulse": 0.0}
 
     # ---------------------------------------------------------------- startup
     def _signal(self, *_):
@@ -62,6 +63,7 @@ class Service:
         gap = self.health.startup_gap()
         self.log.info("service.start", version=__import__("qatraffic").__version__, accounts=cfg.account_count,
                       app=cfg.app_address or "not set", gap_s=round(gap) if gap else None)
+        self._log_config_status()
         wallets = A.load_wallets(cfg.entropy, cfg.account_offset, cfg.account_count,
                                  crosscheck=cfg.wallet_crosscheck, log=self.log)
         self.log.info("accounts.ok", count=len(wallets), first=wallets[0].address, last=wallets[-1].address,
@@ -89,6 +91,19 @@ class Service:
         else:
             self.outbox.lifecycle("Restarted", f"Restarted after {gap:.0f} s.", fields)
 
+    def _log_config_status(self):
+        """One line at boot: is the bot fully configured, or which env vars are missing/blocking.
+        Secret-free (every secret/URL is reported only as set/unset). The runtime 'active vs paused'
+        state is carried by run.attached and the periodic status.pulse, not here."""
+        rep = config_report(self.cfg)
+        p = rep["present"]
+        level = self.log.error if rep["state"] == "blocked" else self.log.info
+        level("config.status", state=rep["state"], ready=rep["ready"], app=p["app"],
+              missing_required=rep["missing_required"], degraded=rep["degraded"],
+              l1=p["l1_rpc"], ingress=p["sequencer_ingress"], egress=p["sequencer_egress"],
+              node_rpc=p["node_rpc"], node_inspect=p["node_inspect"],
+              funder=p["funder_key"], discord=p["discord"])
+
     def _attach_run(self) -> bool:
         """Bind to the deployed app. Returns False while waiting (app not set / no code yet).
 
@@ -110,6 +125,7 @@ class Service:
         try:
             code = ctx.l1._call(lambda w3: w3.eth.get_code(cfg.app_address))
         except RpcUnavailable:
+            ctx.paused_reason = "L1 RPC unreachable"
             return False
         if len(code) == 0:
             ctx.paused_reason = "no contract at QA_TRAFFIC_APP_ADDRESS yet"
@@ -247,7 +263,36 @@ class Service:
                                f"GET /domain = {d}; the bot expects chain {self.cfg.chain_id}, app {self.cfg.app_address}")
             return False
         self.alerts.resolve("seq.domain", "sequencer domain matches")
+        self._check_egress_url()
         return True
+
+    def _check_egress_url(self):
+        """Sanity-probe QA_TRAFFIC_SEQUENCER_EGRESS_URL against a route it must serve. In sequencer
+        alpha.11+ the egress routes (/history, /healthz, /readyz, /latest_snapshot) moved to the
+        INTERNAL listener (default :3001); a 404 on /readyz means the egress URL is pointed at the
+        public ingress port (:3000) instead. Non-blocking -- core traffic (/tx, /fee, /nonce,
+        /domain) runs without egress -- but it raises a clear alert instead of failing silently."""
+        ctx = self.ctx
+        if not ctx.seq or not ctx.seq.egress:
+            return
+        try:
+            ctx.seq.readyz()
+        except SeqRejected as e:
+            if e.status == 404:
+                self.alerts.raise_("seq.egress_url", "critical", "The sequencer egress URL looks misconfigured",
+                                   "GET /readyz on QA_TRAFFIC_SEQUENCER_EGRESS_URL returned 404. In sequencer "
+                                   "alpha.11+ /history, /healthz, /readyz and /latest_snapshot are served only on "
+                                   "the internal listener (default :3001); this URL looks like it points at the "
+                                   "public ingress port (:3000). Point the egress URL at the internal port.")
+                self.log.warn("seq.egress_misrouted", detail="/readyz returned 404 on the egress URL")
+                return
+            self.alerts.resolve("seq.egress_url", "egress URL reachable")
+        except SeqUnavailable as e:
+            # unreachable (down / wrong host): the ordinary rpc path reports that; not a misroute
+            self.log.warn("seq.egress_unreachable", error=str(e))
+            return
+        else:
+            self.alerts.resolve("seq.egress_url", "egress URL serves /readyz")
 
     # ---------------------------------------------------------------- planning
     def _ensure_plans(self):
@@ -368,6 +413,7 @@ class Service:
                 # persistent fault re-raises on the next iteration anyway.
                 self.alerts.resolve("bot.loop_error", "the loop recovered")
             self.health.beat(ok, self._status())
+            self._maybe_pulse()
             elapsed = time.time() - t_iter
             if elapsed > 120:
                 self.log.warn("loop.slow", seconds=round(elapsed))
@@ -440,6 +486,30 @@ class Service:
                                f"funder holds {bal / ETH:.5f} ETH (floor {self.cfg.funder_min_eth} ETH)")
         else:
             self.alerts.resolve("funder.low", f"funder holds {bal / ETH:.5f} ETH")
+
+    def _maybe_pulse(self):
+        """Every QA_TRAFFIC_STATUS_PULSE_SECONDS, log a status.pulse so `fly logs` shows a steady,
+        informative heartbeat (state, actions today, seconds to the next session, soft ops, alerts)
+        between the event-driven lines. Fires on the first loop so the state is visible right at
+        boot. 0 disables it."""
+        if self.cfg.status_pulse_seconds <= 0:
+            return
+        now = time.time()
+        if now - self._t["pulse"] < self.cfg.status_pulse_seconds:
+            return
+        self._t["pulse"] = now
+        s = self._status()
+        # summary carries the human line (incl. the waiting/paused reason); the counters are added
+        # only once attached, so skip None fields to keep the waiting-state pulse clean.
+        fields = {k: v for k, v in (
+            ("actions_today", s.get("actions_today_utc")),
+            ("next_session_in_s", s.get("next_session_in_s")),
+            ("soft_ops", s.get("soft_ops_waiting")),
+            ("pending_txs", s.get("pending_txs")),
+            ("open_alerts", s.get("open_alerts")),
+            ("paused", s.get("paused")),
+        ) if v is not None}
+        self.log.info("status.pulse", s.get("summary", ""), state=s.get("state"), **fields)
 
     def _watch_endpoints(self):
         ctx = self.ctx

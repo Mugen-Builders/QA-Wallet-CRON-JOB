@@ -155,3 +155,15 @@ class Sequencer:
         if not self.egress:
             return None
         return self._req("GET", "/healthz", egress=True).json()
+
+    def readyz(self) -> dict | None:
+        """Egress readiness probe. The service uses it to detect an egress URL pointed at the
+        wrong (ingress) port: that returns 404, raised here as SeqRejected(status=404). Tolerant
+        of a non-JSON body so a plain "ok" does not look like a failure."""
+        if not self.egress:
+            return None
+        r = self._req("GET", "/readyz", egress=True)
+        try:
+            return r.json()
+        except ValueError:
+            return {"status": r.text[:80]}

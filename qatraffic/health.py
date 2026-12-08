@@ -35,15 +35,21 @@ class Health:
         self.started = time.time()
         self._last_ping = 0.0
         self.last_ok = None
+        self.last_status: dict = {}
         self._httpd = None
 
     def serve_http(self):
         """Start a tiny HTTP liveness endpoint in a daemon thread (off unless QA_TRAFFIC_HEALTH_PORT).
 
-        A GET to any path returns 200 while the loop is making progress and 503 once `last_ok` is
-        stale -- i.e. the loop is wedged even though the process (and the systemd watchdog, if any)
-        still appear up. On fly.io, where there is no systemd watchdog, wiring fly.toml's [[checks]]
-        at this port is what restarts a frozen Machine. Bound to 0.0.0.0 for the platform prober.
+        A GET to `/` (or any path but `/status`) returns 200 while the loop is making progress and
+        503 once `last_ok` is stale -- i.e. the loop is wedged even though the process (and the
+        systemd watchdog, if any) still appear up. On fly.io, where there is no systemd watchdog,
+        wiring fly.toml's [[checks]] at this port is what restarts a frozen Machine.
+
+        A GET to `/status` returns 200 with the full, secret-free status dict (the same fields the
+        bot writes to state/heartbeat.json: state, summary, next_session_in_s, actions today, soft
+        ops, vouchers, open alerts) so the live state can be read with a curl, without SSH. Bound to
+        0.0.0.0 for the platform prober.
         """
         port = getattr(self.cfg, "health_port", 0)
         if not port:
@@ -61,10 +67,18 @@ class Health:
                 ref = health.last_ok if health.last_ok is not None else health.started
                 age = now - ref
                 ok = age < max_stale
-                body = json.dumps({
-                    "ok": ok, "last_ok_age_s": round(age, 1), "max_stale_s": max_stale,
-                    "pid": os.getpid(), "uptime_s": round(now - health.started, 1),
-                }).encode()
+                live = {"ok": ok, "last_ok_age_s": round(age, 1), "max_stale_s": max_stale,
+                        "pid": os.getpid(), "uptime_s": round(now - health.started, 1)}
+                if self.path.split("?")[0].rstrip("/") == "/status":
+                    # informational: the full status, always 200 (liveness fields win on any collision)
+                    body = json.dumps({**(health.last_status or {}), **live}, default=str).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps(live).encode()
                 self.send_response(200 if ok else 503)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -100,6 +114,7 @@ class Health:
 
     def beat(self, ok: bool, status: dict):
         now = time.time()
+        self.last_status = status
         if ok:
             self.last_ok = now
         self.db.x("UPDATE heartbeats SET last_beat=?, last_ok=COALESCE(?, last_ok) WHERE id=1", (now, now if ok else None))

@@ -314,3 +314,61 @@ def test_seq_nonce_hint_overrides_broken_endpoint(tmp_path, monkeypatch):
     assert s.next_nonce(addr) == 2
     server["next_nonce"] = 9                              # a recovered endpoint above the hint wins
     assert s.next_nonce(addr) == 9
+
+
+def test_config_report_classifies_and_hides_secrets(tmp_path):
+    # The boot-time self-report: fully configured / idle / blocked, plus which vars are missing,
+    # and never a secret value in the output.
+    from qatraffic.preflight import config_report
+
+    # no app address -> idle (valid config, waits on purpose), not blocked
+    rep = config_report(make_cfg(tmp_path))
+    assert rep["state"] == "idle" and rep["ready"] is True and rep["app_configured"] is False
+    assert any("funder" in d for d in rep["degraded"])
+    assert rep["present"]["entropy"] == "set" and rep["present"]["funder_key"] == "unset"
+
+    # app set but the required endpoints are absent -> blocked, naming the exact vars
+    rep2 = config_report(make_cfg(tmp_path, QA_TRAFFIC_APP_ADDRESS="0x" + "ab" * 20))
+    assert rep2["state"] == "blocked" and rep2["ready"] is False
+    assert "QA_TRAFFIC_SEQUENCER_URL" in rep2["missing_required"]
+    assert "QA_TRAFFIC_NODE_RPC_URL" in rep2["missing_required"]
+    assert "QA_TRAFFIC_NODE_INSPECT_URL" in rep2["missing_required"]
+
+    # a configured secret is reported as "set", never echoed
+    secret = "11" * 32
+    rep3 = config_report(make_cfg(tmp_path, QA_TRAFFIC_FUNDER_KEY="0x" + secret))
+    assert rep3["present"]["funder_key"] == "set"
+    assert secret not in json.dumps(rep3)
+
+
+def test_seq_readyz_404_flags_wrong_port(tmp_path):
+    # An egress URL pointed at the ingress port returns 404 on /readyz; the client surfaces that as
+    # a SeqRejected(404) so the service can raise the "egress URL misconfigured" alert.
+    from qatraffic.seqclient import Sequencer, SeqRejected
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            code = 404 if self.path.split("?")[0] == "/readyz" else 200
+            body = b'{"ok": false}' if code == 404 else b'{"ok": true}'
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        cfg = make_cfg(tmp_path, QA_TRAFFIC_SEQUENCER_URL=base, QA_TRAFFIC_SEQUENCER_EGRESS_URL=base)
+        db = DB(tmp_path / "s.sqlite3")
+        log = EventLog(tmp_path / "logs", stdout=open(os.devnull, "w"))
+        seq = Sequencer(cfg, db, log)
+        with pytest.raises(SeqRejected) as ei:
+            seq.readyz()
+        assert ei.value.status == 404
+    finally:
+        srv.shutdown()
